@@ -180,7 +180,8 @@ class ReligiousFilterTest(unittest.TestCase):
         self.assertFalse({"qawwali", "gnawa", "carnatic"} & set(discovery.WORLD_GENRES))
 
     def test_little_known_genres_stay_away_from_the_suggestions(self):
-        app = (Path(discovery.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+        static = Path(discovery.__file__).parent / "static"
+        app = "".join(f.read_text(encoding="utf-8") for f in sorted(static.glob("*.js")) if f.name != "i18n.js")
         listed = re.search(r"const GENRE_SUGGESTIONS = \[(.*?)\];", app, re.S).group(1)
         listed += re.search(r"const SUBGENRES = \{(.*?)\};", app, re.S).group(1)  # shown as chips too
         suggested = {name.lower() for name in re.findall(r'"([^"]+)"', listed)}

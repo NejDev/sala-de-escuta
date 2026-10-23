@@ -50,7 +50,7 @@ Static files are read from disk on each request (images are cached by browsers f
   The song panel also shows credits from `musicbrainz.py` (by ISRC).
 - `i18n.py`: server messages; `static/i18n.js`: browser texts (a JSON object after `const STRINGS =`).
 - `playlists.py` / `curation.py`: the owner's curated playlists from `playlists.json`.
-- `static/app.js`: the whole front end (no build step, no framework).
+- `static/*.js` (besides `i18n.js`): the front end, split by screen (`core`, `playlists`, `hunt`, `friends`, `achievements`, `artists`, `home`, `roulette`, `keep`, `tour`, `lyrics`, `player`; `app.js` starts it). Plain scripts sharing one global scope, loaded in the order of `index.html` (no build step, no framework). A new file must be added to `index.html` and `app.js` must stay last.
 
 ## Rules
 

@@ -51,7 +51,7 @@ class CatalogTest(unittest.TestCase):
 
     def test_every_browser_key_exists(self):
         keys = set(browser_strings()["en"])
-        app = (STATIC / "app.js").read_text(encoding="utf-8")
+        app = "".join(f.read_text(encoding="utf-8") for f in sorted(STATIC.glob("*.js")) if f.name != "i18n.js")
         used = set(re.findall(r'"([a-z]+(?:\.[a-z0-9_]+)+)"', app))
         # Keys built from a variable.
         used |= {f"hunt.again.{kind}" for kind in ("sense", "roulette", "rabbit", "news")}
