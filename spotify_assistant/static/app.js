@@ -84,12 +84,24 @@ function langOptions() {
 // Screens that aren't playlists: the key becomes the URL #.
 const VIEWS = {
   home: "view.home", sensations: "view.sensations", discover: "view.discover", news: "view.news", artists: "view.artists",
-  reviews: "view.reviews", friends: "view.friends", achievements: "view.achievements",
+  reviews: "view.reviews", friends: "view.friends", achievements: "view.achievements", generator: "view.generator",
 };
 const VIEW_ALIASES = {
   inicio: "home", sensacoes: "sensations", descobrir: "discover", novidades: "news", artistas: "artists",
-  resenhas: "reviews", amigos: "friends", conquistas: "achievements",
+  resenhas: "reviews", amigos: "friends", conquistas: "achievements", gerador: "generator",
 };
+
+/** The playlist generator is behind a flag: the server's `features.generator`, or `localStorage.setItem("flag-generator", "1")`. */
+function generatorOn() {
+  return state.overview?.features?.generator === true || memory.get("flag-generator") === "1";
+}
+
+/** Screens on the shelf for this person (some are behind a flag or opt-in). */
+function viewKeys() {
+  return Object.keys(VIEWS).filter((key) => key === "generator" ? generatorOn()
+    : (key !== "friends" && key !== "achievements") || state.overview.friends);
+}
+
 const MAX_HIGHLIGHTS = 10;  // the server's achievements.MAX_HIGHLIGHTS
 const EVERY = ["daily", "weekly", "monthly"];
 // Home: the ready-made sensation suggested for each time of day (hour it starts -> preset id).
@@ -163,6 +175,7 @@ const state = {
   confirmLeave: false,
   reviews: null,
   review: null,
+  gen: { prompt: "", tracks: null, busy: false, saving: false, name: "", conflict: false, seq: 0 },
   artistFilters: { who: "", hidden: [], order: "new" },
   filters: { rouletteGenre: "", newsGenre: "", min: "", max: "", days: "30", ...savedFilters() },
   added: new Set(),
@@ -357,12 +370,12 @@ async function logout() {
 /** Opens a playlist by key or one of the VIEWS screens. */
 function go(key) {
   key = VIEW_ALIASES[key] || key;
-  if ((key === "friends" || key === "achievements") && state.overview && !state.overview.friends) key = "home";
+  if (state.overview && key in VIEWS && !viewKeys().includes(key)) key = "home";
   return key in VIEWS ? openView(key) : select(key);
 }
 
 function shelfKeys() {
-  return [...state.overview.playlists.map((playlist) => playlist.key), ...Object.keys(VIEWS)];
+  return [...state.overview.playlists.map((playlist) => playlist.key), ...viewKeys()];
 }
 
 async function select(key) {
@@ -422,7 +435,7 @@ function renderShelf() {
     current: onPlaylist && playlist.key === state.selected,
     number: index + 1,
   }));
-  const views = Object.entries(VIEWS).filter(([key]) => (key !== "friends" && key !== "achievements") || state.overview.friends);
+  const views = viewKeys().map((key) => [key, VIEWS[key]]);
   const room = views.map(([key, label], index) => item({
     key,
     badge: key === "achievements" ? state.overview.achievements?.new : 0,
@@ -817,9 +830,167 @@ function renderIntro() {
   setMood(huntHere()?.color || moment?.color || ROOM_LIGHT);
   const intro = {
     home: homeView, sensations: senseIntro, discover: discoverIntro, news: newsIntro, artists: artistsIntro,
-    reviews: reviewsView, friends: friendsView, achievements: achievementsView,
+    reviews: reviewsView, friends: friendsView, achievements: achievementsView, generator: generatorView,
   }[state.view];
   sleeve.replaceChildren(...intro());
+}
+
+// ---------- Playlist generator (behind a flag)
+
+function generatorExamples() {
+  // Literal keys, so the i18n test sees them used.
+  return [t("gen.example_1"), t("gen.example_2"), t("gen.example_3"), t("gen.example_4")];
+}
+
+function generatorView() {
+  const gen = state.gen;
+  const input = h("textarea", {
+    class: "filter-control gen-input",
+    id: "gen-prompt",
+    rows: "3",
+    maxlength: "300",
+    placeholder: t("gen.placeholder"),
+    disabled: gen.busy,
+    oninput: (event) => {
+      gen.prompt = event.target.value;
+      $("#gen-build").disabled = !gen.prompt.trim();
+    },
+    onkeydown: (event) => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) generate(event);
+    },
+  });
+  input.value = gen.prompt;
+  const examples = generatorExamples().map((text) => h("li", null, h("button", {
+    class: "genre-chip gen-chip",
+    type: "button",
+    disabled: gen.busy,
+    onclick: () => {
+      gen.prompt = text;
+      input.value = text;
+      $("#gen-build").disabled = false;
+      input.focus();
+    },
+  }, text)));
+  const form = h("form", { class: "gen-form", onsubmit: generate },
+    h("label", { class: "field-label", for: "gen-prompt" }, t("gen.label")),
+    input,
+    h("span", { class: "gen-examples-label", id: "gen-examples-label" }, t("gen.examples")),
+    h("ul", { class: "genre-row gen-chips", "aria-labelledby": "gen-examples-label" }, examples),
+    h("div", null,
+      h("button", { class: "play-button", id: "gen-build", type: "submit", disabled: gen.busy || !gen.prompt.trim() }, t("gen.build"))));
+  return [
+    viewHead("roulette", t("view.generator"), t("gen.description")),
+    h("section", { class: "home-section gen" },
+      form,
+      h("p", { class: "meta gen-status", role: "status" }, gen.busy ? t("gen.loading") : ""),
+      gen.busy ? generatorSkeleton() : generatorResult()),
+  ];
+}
+
+function generatorSkeleton() {
+  return h("ul", { class: "gen-list is-loading", "aria-hidden": "true" },
+    Array.from({ length: 6 }, () => h("li", { class: "gen-track" }, h("span", { class: "track-art" }), h("span", { class: "gen-skeleton" }))));
+}
+
+function generatorResult() {
+  const gen = state.gen;
+  if (!gen.tracks) return null;
+  const count = gen.tracks.length;
+  const list = count
+    ? h("ul", { class: "gen-list", id: "gen-list" }, gen.tracks.map((track) => h("li", { class: "gen-track" },
+      track.image ? h("img", { class: "track-art", src: track.image, alt: "", loading: "lazy" }) : h("span", { class: "track-art" }),
+      h("span", { class: "gen-track-text" },
+        h("span", { class: "gen-track-title" }, track.title),
+        h("span", { class: "gen-track-artists" }, track.artists)),
+      h("span", { class: "track-time" }, track.duration_ms ? clock(track.duration_ms) : ""),
+      h("button", {
+        class: "icon-button gen-remove",
+        type: "button",
+        title: t("gen.remove", { title: track.title }),
+        "aria-label": t("gen.remove", { title: track.title }),
+        onclick: () => removeGenerated(track.uri),
+      }, icon(CLOSE_ICON)))))
+    : h("p", { class: "tracks-empty", id: "gen-list", tabindex: "-1" }, t("gen.empty"));
+  const save = count > 0 && h("form", { class: "gen-save", onsubmit: saveGenerated },
+    h("label", { class: "field-label", for: "gen-name" }, t("gen.name_label")),
+    h("div", { class: "review-link-row" },
+      h("input", {
+        class: "filter-control", id: "gen-name", type: "text", maxlength: "100", autocomplete: "off", required: true,
+        value: gen.name, disabled: gen.saving,
+        oninput: (event) => { gen.name = event.target.value; gen.conflict = false; },
+      }),
+      gen.conflict
+        ? h("button", { class: "play-button", type: "button", disabled: gen.saving, onclick: () => saveGenerated(null, true) }, t("gen.replace"))
+        : h("button", { class: "play-button", type: "submit", disabled: gen.saving }, gen.saving ? t("gen.saving") : t("gen.save"))),
+    gen.conflict && h("p", { class: "meta is-warning", role: "alert" }, t("gen.exists")),
+    h("p", { class: "meta" }, t("gen.hint_save")));
+  return h("div", { class: "gen-result" },
+    h("div", { class: "section-head" },
+      h("h2", { class: "section-title", "aria-live": "polite" }, t("gen.result", { count })),
+      h("button", { class: "ghost-button is-small", type: "button", onclick: generate }, t("gen.again"))),
+    list,
+    save);
+}
+
+async function generate(event) {
+  event?.preventDefault();
+  const gen = state.gen;
+  const prompt = gen.prompt.trim();
+  if (!prompt || gen.busy) return;
+  const seq = ++gen.seq;
+  gen.busy = true;
+  gen.conflict = false;
+  renderIntro();
+  try {
+    // "Generate again" sends the previous songs so the server can offer others.
+    const exclude = (gen.tracks || []).map((track) => track.uri);
+    const { tracks } = await api("/api/generator", { prompt, exclude });
+    if (seq !== gen.seq) return;
+    gen.tracks = tracks;
+    gen.name = gen.name || prompt.slice(0, 60);
+  } catch (error) {
+    if (seq !== gen.seq) return;
+    toast(error.message, true);
+  }
+  gen.busy = false;
+  if (state.view === "generator") renderIntro();
+}
+
+function removeGenerated(uri) {
+  const gen = state.gen;
+  const index = gen.tracks.findIndex((track) => track.uri === uri);
+  if (index < 0) return;
+  const [track] = gen.tracks.splice(index, 1);
+  renderIntro();
+  // Keep the keyboard where it was: the button that took the removed row's place.
+  const buttons = document.querySelectorAll(".gen-remove");
+  (buttons[Math.min(index, buttons.length - 1)] || $("#gen-list"))?.focus();
+  toast(t("gen.removed", { title: track.title }));
+}
+
+async function saveGenerated(event, replace = false) {
+  event?.preventDefault();
+  const gen = state.gen;
+  const name = gen.name.trim();
+  if (!name || gen.saving || !gen.tracks?.length) return;
+  gen.saving = true;
+  renderIntro();
+  try {
+    const uris = gen.tracks.map((track) => track.uri);
+    const { message } = await api("/api/playlists/new", { name, uris, replace, every: null });
+    markAdded(uris);
+    state.myPlaylists = null;
+    gen.conflict = false;
+    toast(message);
+  } catch (error) {
+    if (error.data?.exists) gen.conflict = true;
+    else toast(error.message, true);
+  }
+  gen.saving = false;
+  if (state.view === "generator") {
+    renderIntro();
+    if (gen.conflict) $("#gen-name")?.focus();
+  }
 }
 
 /** Notice when Spotify paused searches: Sensations, Discover and New releases depend on them. */
