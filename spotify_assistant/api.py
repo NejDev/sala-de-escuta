@@ -25,7 +25,7 @@ ITEMS_PER_REQUEST = 100
 # Global brake: at most ~4 requests per second to Spotify, counting everything (player, searches...).
 MIN_INTERVAL_S = 0.25
 # Families Spotify punishes hard for bursts get their own slower lane (seconds between requests).
-SLOW_FAMILIES = {"artists": 2.0}
+SLOW_FAMILIES = {"artists": 2.0, "search": 1.0}
 
 log = logging.getLogger(__name__)
 
@@ -82,8 +82,9 @@ class _Gate:
     def wait_turn(self, family: str = "") -> None:
         with self._lock:
             now = time.monotonic()
-            slot = max(now, self._next_slot, self._family_slots.get(family, 0.0))
-            self._next_slot = slot + MIN_INTERVAL_S
+            turn = max(now, self._next_slot)
+            self._next_slot = turn + MIN_INTERVAL_S  # waiting in a slow lane doesn't hold the player back
+            slot = max(turn, self._family_slots.get(family, 0.0))
             if family in SLOW_FAMILIES:
                 self._family_slots[family] = slot + SLOW_FAMILIES[family]
         if slot > now:

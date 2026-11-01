@@ -50,6 +50,17 @@ class RateGateTest(unittest.TestCase):
         self.assertEqual(api.endpoint_family("/me/player/next"), "me/player")
         self.assertEqual(api.endpoint_family("/albums/1/tracks"), "albums")
 
+    def test_searches_take_a_slower_lane_that_holds_nothing_else(self):
+        with mock.patch.object(api.time, "monotonic", return_value=100.0), \
+                mock.patch.object(api.time, "sleep") as sleep:
+            api.gate.wait_turn("search")
+            api.gate.wait_turn("search")
+            api.gate.wait_turn("search")
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.0, 2.0])
+            sleep.reset_mock()
+            api.gate.wait_turn("me/player")  # the player only waits for the global brake
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.75])
+
     def test_long_429_pauses_only_that_family_without_touching_the_network(self):
         sp = api.Spotify(lambda: "token", "BR")
         too_many = api.SpotifyError(429, "limite", retry_after=70000, family="search")
