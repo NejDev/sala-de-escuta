@@ -31,6 +31,7 @@ Static files are read from disk on each request (images are cached by browsers f
 
 - `dashboard.py`: HTTP server, routes, per-person state (`Profile`), discoveries, favorites and the scheduler thread.
 - `discovery.py`: Sensations, roulette, rabbit hole, new releases; Deezer → Spotify matching by ISRC.
+- `interpreter.py`: turns a typed request ("k-pop bad vibes", "3 horas sem funk") into search filters, by rules (no AI).
 - `artists.py` / `musicbrainz.py`: the Artists search (band members and their Spotify profiles from MusicBrainz).
 - `social.py`: Friends (opt-in): recently played history, affinity, matches; who may use it (data/room.json).
   Never expose a non-member's data, and never what a member played alone (only matches show songs).

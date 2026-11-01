@@ -92,7 +92,7 @@ FEELINGS: tuple[tuple[tuple[str, ...], dict], ...] = (
      {"bpm": [60, 115], "energy": [0.2, 0.8], "color": "#9C7AA8",
       "sources": ["sofrência", "fossa", "breakup songs", "músicas de término"]}),
     (("trist", "chor", "depre", "melancol", "melanchol", "deprimid", "sad", "sadn", "luto", "cry", "cryi",
-      "grief", "griev", "mourn", "gloom"),
+      "grief", "griev", "mourn", "gloom", "bad vibes", "bad mood", "bad day", "mau humor", "mal humor"),
      {"bpm": [55, 100], "energy": [0.0, 0.62], "color": "#8E9AAF",
       "sources": ["músicas tristes", "sad songs", "sad piano", "sad indie"]}),
     (("saudad", "nostalg", "lembranc", "infancia", "memor", "miss you", "missing", "childhood", "throwback"),
@@ -271,7 +271,7 @@ fan_counts = FanCounts()
 
 @dataclass
 class Hunt:
-    kind: str  # sense | roulette | rabbit | news | artist
+    kind: str  # sense | roulette | rabbit | news | artist | generator
     label: str
     color: str | None = None
     status: str = "running"  # running | done | error | cancelled
@@ -286,6 +286,9 @@ class Hunt:
     artist: dict | None = None  # Artists search: who it is, with members and subunits
     releases: list[dict] = field(default_factory=list)  # Artists search: their releases, newest first
     candidates: list[dict] = field(default_factory=list)  # Artists search: "which one?" when names repeat
+    target_ms: int | None = None  # a request that asked for a length: the list grows until it reaches it
+    avoid: tuple[str, ...] = ()  # normalized words that keep a song or playlist out ("sem funk")
+    exclude: Collection[str] = frozenset()  # Spotify uris not to offer again
 
     def snapshot(self) -> dict:
         return {
@@ -611,18 +614,21 @@ def find_from(track: dict, reason: str = "", bpm: float | None = None, energy: f
 
 def gather_candidates(
     dz: Deezer, queries: list[str], rng: random.Random, blocked: Collection[str] = frozenset(),
+    avoid: tuple[str, ...] = (),
 ) -> list[dict]:
     """Tracks with previews from playlists made for the moment, alternating between the sources."""
     groups, seen = [], set()
     for query in queries:
         playlists = [p for p in dz.search_playlists(query) if p.get("nb_tracks", 0) >= 10][:6]
         for playlist in rng.sample(playlists, min(PLAYLISTS_PER_SOURCE, len(playlists))):
+            if avoid and _says((playlist.get("title", ""),), avoid):  # "sem funk": not from a funk playlist
+                continue
             listed = dz.playlist_tracks(playlist["id"])
             if religious_collection(playlist.get("title", ""), listed, playlist.get("user", {}).get("name", "")):
                 continue
             tracks = []
             for track in listed:
-                if usable(track, blocked) and track["id"] not in seen:
+                if usable(track, blocked) and track["id"] not in seen and not (avoid and _says(_track_texts(track), avoid)):
                     seen.add(track["id"])
                     tracks.append(track)
             rng.shuffle(tracks)
@@ -725,14 +731,17 @@ def sense(
     blocked: Collection[str] = frozenset(),
     size: FanRange = ANY_SIZE,
     listeners: ListenerCap = NO_CAP,
+    listen_count: int | None = None,
 ) -> None:
+    """`listen_count`: candidates to listen to (a long request needs more than the usual).
+    A hunt with a `target_ms` stops when the songs add up to it instead of at SENSE_TARGET."""
     hunt.message = t("sense.looking")
-    candidates = gather_candidates(dz, spec["sources"], rng, blocked)
+    candidates = gather_candidates(dz, spec["sources"], rng, blocked, hunt.avoid)
     if not candidates:
         hunt.message = t("sense.no_playlists", name=spec["name"])
         return
     by_consensus = spec.get("bpm") is None
-    want = CONSENSUS_LISTEN if by_consensus else SENSE_MAX_LISTEN
+    want = listen_count or (CONSENSUS_LISTEN if by_consensus else SENSE_MAX_LISTEN)
     # With a listener cap, more right-sized candidates are gathered: Last.fm turns some of them down.
     candidates = within_size(dz, candidates, size, LISTENER_SCAN_MAX if listeners.active else want, hunt)
     if hunt.cancelled:
@@ -759,12 +768,19 @@ def sense(
         if bpm is not None:
             _add_find(hunt, sp, track, analysis, bpm, seen, blocked)
         hunt.message = t("sense.listening", progress=hunt.progress, total=hunt.total, found=len(hunt.finds))
-        if len(hunt.finds) >= SENSE_TARGET:
+        if _enough(hunt):
             break
     if hunt.finds:
         hunt.message = t("sense.done", count=len(hunt.finds), name=spec["name"], heard=hunt.progress)
     else:
         hunt.message = t("sense.none")
+
+
+def _enough(hunt: Hunt) -> bool:
+    """A request with a length is done when the songs add up to it; any other discovery stops at SENSE_TARGET."""
+    if hunt.target_ms:
+        return sum(find.duration_ms for find in hunt.finds) >= hunt.target_ms
+    return len(hunt.finds) >= SENSE_TARGET
 
 
 def _add_find(
@@ -774,7 +790,9 @@ def _add_find(
     if blocked_track(track, blocked):  # blocked while the discovery was running
         return
     match = to_spotify(sp, track)
-    if not match or blocked_track(match, blocked):
+    if not match or blocked_track(match, blocked) or religious_track(match) or match["uri"] in hunt.exclude:
+        return
+    if hunt.avoid and _says(_track_texts(match), hunt.avoid):
         return
     key = curation.normalize(f"{match['name']} {match['artists'][0]['name']}")
     if key not in seen:
@@ -818,7 +836,7 @@ def _sense_by_consensus(
         if hunt.cancelled:
             return
         _add_find(hunt, sp, track, analysis, round(analysis.bpm), seen, blocked)
-        if len(hunt.finds) >= SENSE_TARGET:
+        if _enough(hunt):
             break
     hunt.message = (
         t("consensus.done", count=len(hunt.finds), name=spec["name"], bpm=round(center[0]))
