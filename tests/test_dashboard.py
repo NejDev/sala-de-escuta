@@ -9,9 +9,10 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from spotify_assistant import achievements, auth, config, dashboard, favorites, i18n, lastfm, lyrics, social
+from spotify_assistant import achievements, auth, config, dashboard, discovery, favorites, i18n, lastfm, lyrics, social
 from spotify_assistant.config import Settings
 from spotify_assistant.lastfm import LastFmError, Listeners
+from tests import test_discovery as fakes
 
 CONFIG = {
     "market": "BR",
@@ -687,6 +688,131 @@ class ServerTest(unittest.TestCase):
 
     def test_unknown_route(self):
         self.assertEqual(self.request("/api/nada")[0], 404)
+
+    def generator(self, tracks, spotify=None):
+        """/api/generator runs a real Sensation here, with fake sources and a fake meter."""
+        deezer = fakes.FakeDeezer(
+            playlists={source: [{"id": 1, "nb_tracks": 50, "title": "Lista"}]
+                       for source in ("rock hits", "rock nacional")},
+            tracks={1: tracks},
+        )
+        self.server.app.deezer = deezer
+        self.fake = spotify or fakes.FakeSpotify()
+        sense = discovery.sense
+        patches = [
+            mock.patch.object(dashboard.tempo, "available", return_value=True),
+            mock.patch.object(discovery, "sense",
+                              lambda *args, **kwargs: sense(*args, measure=fakes.fake_measure, **kwargs)),
+            mock.patch.object(discovery, "matches", discovery.MatchCache()),
+            mock.patch.object(config, "MATCH_CACHE_FILE", self.data / "matches.json"),
+            mock.patch.object(config, "TEMPO_CACHE_FILE", self.data / "tempo.json"),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_generator_answers_as_the_screen_expects(self):
+        class Spotify(fakes.FakeSpotify):
+            def search(self, query, kind, offset=0):
+                return [{"uri": found["uri"], "name": "So What", "duration_ms": 562000,
+                         "artists": [{"name": "Miles Davis"}, {"name": "Bill Evans"}],
+                         "album": {"images": [{"url": "cover", "width": 64}]}}
+                        for found in super().search(query, kind, offset)]
+
+        self.generator([fakes.dz_track(1, 120)], Spotify())
+        status, data = self.post("/api/generator", {"prompt": "rock", "exclude": []})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["tracks"], [{"uri": "spotify:track:1", "title": "So What",
+                                           "artists": "Miles Davis, Bill Evans", "image": "cover",
+                                           "duration_ms": 562000}])
+        self.assertEqual(data["request"]["genres"], ["rock"])
+
+    def test_generator_offers_other_songs_and_ignores_a_bad_exclude(self):
+        self.generator([fakes.dz_track(1, 120), fakes.dz_track(2, 120)])
+        _, data = self.post("/api/generator", {"prompt": "rock", "exclude": ["spotify:track:1"]})
+        self.assertEqual([track["uri"] for track in data["tracks"]], ["spotify:track:2"])
+        for exclude in (None, 5, "spotify:track:1", [5, None, "javascript:x"]):
+            status, data = self.post("/api/generator", {"prompt": "rock", "exclude": exclude})
+            self.assertEqual((status, len(data["tracks"])), (200, 2), exclude)
+
+    def test_generator_leaves_out_religious_songs_and_what_the_person_blocked(self):
+        self.generator([fakes.dz_track(1, 120, artist="Banda Chata"), fakes.dz_track(2, 120, title="Louvor ao Senhor"),
+                        fakes.dz_track(3, 120)])
+        self.post("/api/blocked", {"artist": "Banda Chata"})
+        _, data = self.post("/api/generator", {"prompt": "rock"})
+        self.assertEqual([track["uri"] for track in data["tracks"]], ["spotify:track:3"])
+        _, data = self.post("/api/generator", {"prompt": "rock"}, as_user="ana")  # blocked by someone else
+        self.assertEqual(sorted(track["uri"] for track in data["tracks"]), ["spotify:track:1", "spotify:track:3"])
+
+    def test_generator_checks_the_request(self):
+        self.generator([fakes.dz_track(1, 120)])
+        self.assertEqual(self.post("/api/generator", {"prompt": "   "})[0], 400)
+        self.assertEqual(self.post("/api/generator", {})[0], 400)
+        self.assertEqual(self.post("/api/generator", {"prompt": "x" * 301})[0], 400)
+        self.assertEqual(self.post("/api/generator", {"prompt": "rock" + " a" * 148})[0], 200)
+        with mock.patch.object(dashboard.tempo, "available", return_value=False):
+            self.assertEqual(self.post("/api/generator", {"prompt": "rock"})[0], 409)
+        with mock.patch.object(dashboard.gate, "remaining", return_value=3600):
+            status, data = self.post("/api/generator", {"prompt": "rock"})
+        self.assertEqual(status, 429)
+        self.assertIn("pausou as buscas", data["error"])
+
+    def test_generator_says_why_when_nothing_was_found(self):
+        self.generator([fakes.dz_track(1, 120)])
+        status, data = self.post("/api/generator", {"prompt": "rock", "exclude": ["spotify:track:1"]})
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"], "Nenhuma prévia ficou no ritmo desta vez. Gere de novo para ouvir outras.")
+
+    def test_generator_reports_a_failure_instead_of_a_short_list(self):
+        from spotify_assistant.api import SpotifyError
+
+        class Paused(fakes.FakeSpotify):
+            def search(self, query, kind, offset=0):
+                if query == "isrc:ISRC2":
+                    raise SpotifyError(429, "x", retry_after=3600, family="search")
+                return super().search(query, kind, offset)
+
+        self.generator([fakes.dz_track(1, 120), fakes.dz_track(2, 120)], Paused())
+        status, data = self.post("/api/generator", {"prompt": "rock"})
+        self.assertEqual(status, 502)
+        self.assertIn("pausou as buscas", data["error"])
+
+    def test_generator_stopped_by_another_discovery_says_so(self):
+        self.generator([fakes.dz_track(1, 120)])
+        sense = discovery.sense
+
+        def overtaken(hunt, *args, **kwargs):
+            sense(hunt, *args, **kwargs)
+            hunt.cancelled = True
+
+        with mock.patch.object(discovery, "sense", overtaken):
+            status, data = self.post("/api/generator", {"prompt": "rock"})
+        self.assertEqual(status, 409)
+        self.assertIn("Outra descoberta", data["error"])
+
+    def test_generator_stops_the_discovery_before_it(self):
+        self.generator([fakes.dz_track(1, 120)])
+        running = dashboard.Hunt("sense", "Antes")
+        self.server.app.profile("paulo").hunt = running
+        self.assertEqual(self.post("/api/generator", {"prompt": "rock"})[0], 200)
+        self.assertTrue(running.cancelled)
+
+    def test_generated_songs_save_through_the_usual_route_but_are_no_favorite(self):
+        self.generator([fakes.dz_track(1, 120), fakes.dz_track(2, 120)])
+        _, data = self.post("/api/generator", {"prompt": "rock"})
+        uris = [track["uri"] for track in data["tracks"]]
+        self.fake = FakeSpotify()
+        status, saved = self.post("/api/playlists/new", {"name": "Minha", "uris": uris[:1], "every": None})
+        self.assertEqual((status, saved["favorite"]), (200, False))
+        self.assertEqual(self.fake.replaced, [("new1", uris[:1])])
+        status, data = self.post("/api/playlists/new", {"name": "Outra", "uris": uris, "every": "weekly"})
+        self.assertEqual(status, 400)  # no recipe: nothing would rebuild it
+        self.assertEqual(self.request("/api/hunts/current")[0], 200)
+
+    def test_overview_says_whether_the_generator_is_on(self):
+        for available in (True, False):
+            with mock.patch.object(dashboard.tempo, "available", return_value=available):
+                self.assertEqual(json.loads(self.request("/api/overview")[1])["features"], {"generator": available})
 
     def post(self, path, body, as_user="paulo"):
         status, raw = self.request(path, body, as_user=as_user)

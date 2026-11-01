@@ -24,8 +24,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from . import (accounts, achievements, artists, config, curation, discovery, favorites, i18n, lastfm, lyrics, reviews,
-               social, tempo)
+from . import (accounts, achievements, artists, config, curation, discovery, favorites, i18n, interpreter, lastfm,
+               lyrics, reviews, social, tempo)
 from .api import Spotify, SpotifyError, gate
 from .auth import (
     LIBRARY_SCOPES, PLAYER_SCOPES, SOCIAL_SCOPES, TASTE_SCOPES, AuthRequest, TokenManager, exchange_code, missing_scopes,
@@ -70,6 +70,7 @@ PLAYLIST_NAME_MAX = 100
 SAVE_MAX_TRACKS = 500
 ITEMS_PER_ADD = 100  # Spotify's limit per request
 FEELING_MAX_CHARS = 60
+PROMPT_MAX_CHARS = 300  # the playlist generator's text box
 SONG_MAX_CHARS = 200  # a song for the rabbit hole: what was typed, or its artist and title
 ISRC_LIKE = re.compile(r"[A-Z]{2}[A-Z0-9]{3}\d{7}")
 SONG_INFO_KEPT = 500  # what Last.fm said about the latest songs, kept in memory
@@ -343,6 +344,7 @@ class App:
             "search_paused_s": gate.remaining("search"),
             "lastfm": self.listener_counts is not None,
             "achievements": self._medal_summary(user) if social.allowed(user.id) else None,
+            "features": {"generator": tempo.available()},
         }
 
     def _medal_summary(self, user: Profile) -> dict:
@@ -716,6 +718,50 @@ class App:
                     self.listener_counts.save()
         hunt.recipe = recipe
         return hunt, task
+
+    def generate(self, user: Profile, body: dict) -> dict:
+        """The playlist generator: a Sensation read from typed text, answered when it's done. Nothing is saved here:
+        the person drops what they don't like first and saves through /api/playlists/new."""
+        prompt = " ".join(str(body.get("prompt") or "").split())
+        if not prompt:
+            raise UserError(t("err.generator_prompt"))
+        if len(prompt) > PROMPT_MAX_CHARS:
+            raise UserError(t("err.feeling_too_long", max=PROMPT_MAX_CHARS))
+        if not tempo.available():
+            raise UserError(t("err.tempo_missing"), 409)
+        self._check_search()
+        exclude = body.get("exclude")
+        exclude = exclude if isinstance(exclude, list) else []
+        request = interpreter.interpret(prompt)
+        spec = request.spec
+        # In the same place as any discovery: one at a time per person, which also keeps searches from piling up.
+        hunt = Hunt("generator", spec["name"], color=spec.get("color"), spec=spec, target_ms=request.target_ms,
+                    avoid=request.avoid_terms,
+                    exclude={uri for uri in exclude if isinstance(uri, str) and TRACK_URI.fullmatch(uri)})
+        sp = self.spotify(user)
+        cache = discovery.TempoCache()
+
+        def task() -> None:
+            try:
+                discovery.sense(hunt, spec, sp, self.deezer, random.Random(), cache, blocked=user.blocked,
+                                listen_count=request.listen_count())
+            finally:
+                cache.save()
+
+        with user.lock:
+            if user.hunt:
+                user.hunt.cancelled = True
+            user.hunt = hunt
+        self._run_hunt(hunt, task, i18n.current())
+        if hunt.status == "error":
+            raise UserError(hunt.message, 502)
+        if hunt.status == "cancelled":
+            raise UserError(t("err.generator_cancelled"), 409)
+        if not hunt.finds:  # to the screen, an empty list means the person took every song out
+            raise UserError(hunt.message or t("sense.none"), 404)
+        tracks = [{"uri": find.uri, "title": find.title, "artists": find.subtitle, "image": find.image,
+                   "duration_ms": find.duration_ms} for find in hunt.finds]
+        return {"tracks": tracks, "request": request.summary()}
 
     def feature_track(self, user: Profile, body: dict) -> dict:
         """The track on someone else's album where the artist (or a member) appears, to play from it."""
@@ -1717,6 +1763,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return app.current_job(user)
         if method == "POST" and path == "/api/hunts":
             return app.start_hunt(user, body)
+        if method == "POST" and path == "/api/generator":
+            return app.generate(user, body)
         if method == "GET" and path == "/api/hunts/current":
             return app.current_hunt(user)
         if method == "GET" and path == "/api/blocked":
